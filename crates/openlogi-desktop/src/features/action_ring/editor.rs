@@ -17,7 +17,7 @@ use openlogi_core::binding::{
 
 use super::action_icons::action_icon_path;
 use crate::features::binding_editor::editor_section;
-use crate::features::keyboard::editors::PowerUserKind;
+use crate::features::keyboard::editors::{PowerUserKind, text_editor_seed};
 use crate::state::AppState;
 use crate::ui::action::localized_action_label;
 use crate::ui::components::{MenuRow, control_input};
@@ -45,9 +45,6 @@ pub(super) fn action_library(
     pal: Palette,
 ) -> impl IntoElement {
     let current_action = current.map(ActionRingEntry::action).cloned();
-    let current_label = current_action
-        .as_ref()
-        .map_or_else(|| tr!("action_ring.empty_slot"), localized_action_label);
 
     v_flex()
         .debug_selector(|| "ring-slot-editor".into())
@@ -60,32 +57,7 @@ pub(super) fn action_library(
         .border_1()
         .border_color(pal.border)
         .bg(pal.panel)
-        .child(
-            v_flex()
-                .flex_none()
-                .gap_1()
-                .border_b_1()
-                .border_color(pal.border)
-                .p_3()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_subheading().child(slot_title(slot)))
-                        .child(
-                            Button::new("ring-clear-slot")
-                                .compact()
-                                .label(tr!("action_ring.clear_slot"))
-                                .on_click(move |_, _, cx| commit_slot(slot, None, cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_caption()
-                        .text_color(pal.text_muted)
-                        .child(current_label),
-                ),
-        )
+        .child(slot_header(slot, current_action.as_ref(), pal))
         .child(action_rows_scroller(
             v_flex()
                 .p_1p5()
@@ -98,9 +70,15 @@ pub(super) fn action_library(
                         pal,
                     ))
                 })
-                .child(path_editor(slot, application_input, pal))
+                .child(path_editor(
+                    slot,
+                    current_action.as_ref(),
+                    application_input,
+                    pal,
+                ))
                 .child(text_action_editor(
                     slot,
+                    current_action.as_ref(),
                     PowerUserKind::TypeText,
                     &power_user.type_text,
                     pal,
@@ -112,6 +90,7 @@ pub(super) fn action_library(
                 .when(cfg!(target_os = "macos"), |library| {
                     library.child(text_action_editor(
                         slot,
+                        current_action.as_ref(),
                         PowerUserKind::RunAppleScript,
                         &power_user.applescript,
                         pal,
@@ -119,6 +98,7 @@ pub(super) fn action_library(
                 })
                 .child(text_action_editor(
                     slot,
+                    current_action.as_ref(),
                     PowerUserKind::RunShellCommand,
                     &power_user.shell_command,
                     pal,
@@ -136,8 +116,64 @@ pub(super) fn action_library(
                 .border_color(pal.border)
                 .px_1p5()
                 .pb_2()
-                .child(shortcut_editor(slot, shortcut_input, pal)),
+                .child(shortcut_editor(
+                    slot,
+                    current_action.as_ref(),
+                    shortcut_input,
+                    pal,
+                )),
         )
+}
+
+fn slot_header(slot: ActionRingSlot, current: Option<&Action>, pal: Palette) -> impl IntoElement {
+    let current_label =
+        current.map_or_else(|| tr!("action_ring.empty_slot"), localized_action_label);
+
+    v_flex()
+        .flex_none()
+        .gap_1()
+        .border_b_1()
+        .border_color(pal.border)
+        .p_3()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_subheading().child(slot_title(slot)))
+                .child(
+                    Button::new("ring-clear-slot")
+                        .compact()
+                        .label(tr!("action_ring.clear_slot"))
+                        .on_click(move |_, _, cx| commit_slot(slot, None, cx)),
+                ),
+        )
+        .child(
+            div()
+                .text_caption()
+                .text_color(pal.text_muted)
+                .child(current_label),
+        )
+        .when_some(current.and_then(unlabelled_payload), |header, payload| {
+            header.child(
+                div()
+                    .debug_selector(|| "ring-slot-payload".into())
+                    .w_full()
+                    .truncate()
+                    .text_caption()
+                    .child(payload),
+            )
+        })
+}
+
+/// The script or command behind an action whose label names only its kind, on
+/// one line. Every other action's label already says what it does.
+fn unlabelled_payload(action: &Action) -> Option<gpui::SharedString> {
+    match action {
+        Action::RunAppleScript(text) | Action::RunShellCommand(text) => {
+            Some(text.lines().collect::<Vec<_>>().join(" ").into())
+        }
+        _ => None,
+    }
 }
 
 fn slot_title(slot: ActionRingSlot) -> gpui::SharedString {
@@ -248,10 +284,12 @@ fn icon_button(
 
 fn shortcut_editor(
     slot: ActionRingSlot,
+    current: Option<&Action>,
     input: &Entity<InputState>,
     pal: Palette,
 ) -> impl IntoElement {
     let submit_input = input.clone();
+    let current = current.cloned();
     v_flex()
         .debug_selector(|| "ring-custom-shortcut".into())
         .gap_1()
@@ -271,16 +309,24 @@ fn shortcut_editor(
                         .label(tr!("common.add"))
                         .on_click(move |_, _, cx| {
                             let shortcut = submit_input.read(cx).value().to_string();
-                            if let Ok(combo) = shortcut.parse::<KeyCombo>() {
-                                commit_action(slot, Action::CustomShortcut(combo), cx);
+                            let kind = PowerUserKind::CustomShortcut;
+                            if let Some(action) = submitted_action(current.as_ref(), kind, shortcut)
+                            {
+                                commit_action(slot, action, cx);
                             }
                         }),
                 ),
         )
 }
 
-fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -> impl IntoElement {
+fn path_editor(
+    slot: ActionRingSlot,
+    current: Option<&Action>,
+    input: &Entity<InputState>,
+    pal: Palette,
+) -> impl IntoElement {
     let submit_input = input.clone();
+    let current = current.cloned();
     v_flex()
         .gap_1()
         .child(editor_section(
@@ -302,8 +348,9 @@ fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -
                         .label(tr!("common.add"))
                         .on_click(move |_, _, cx| {
                             let path = submit_input.read(cx).value().to_string();
-                            if let Ok(target) = ApplicationTarget::new(path, "") {
-                                commit_action(slot, Action::OpenApplication(target), cx);
+                            let kind = PowerUserKind::OpenApplication;
+                            if let Some(action) = submitted_action(current.as_ref(), kind, path) {
+                                commit_action(slot, action, cx);
                             }
                         }),
                 ),
@@ -312,11 +359,13 @@ fn path_editor(slot: ActionRingSlot, input: &Entity<InputState>, pal: Palette) -
 
 fn text_action_editor(
     slot: ActionRingSlot,
+    current: Option<&Action>,
     kind: PowerUserKind,
     input: &Entity<InputState>,
     pal: Palette,
 ) -> impl IntoElement {
     let submit_input = input.clone();
+    let current = current.cloned();
     v_flex()
         .gap_1()
         .child(editor_section(tr!(kind.heading_key()), pal))
@@ -335,7 +384,7 @@ fn text_action_editor(
                         .label(tr!("common.add"))
                         .on_click(move |_, _, cx| {
                             let text = submit_input.read(cx).value().to_string();
-                            if let Some(action) = power_user_action(kind, text) {
+                            if let Some(action) = submitted_action(current.as_ref(), kind, text) {
                                 commit_action(slot, action, cx);
                             }
                         }),
@@ -343,10 +392,18 @@ fn text_action_editor(
         )
 }
 
-/// `None` also for [`PowerUserKind::Workflow`] (no single-field editor here)
-/// and for [`PowerUserKind::OpenApplication`] and
-/// [`PowerUserKind::CustomShortcut`] (the ring has its own path and shortcut
-/// editors).
+/// The action a slot field's Add button commits. An unedited field keeps the
+/// slot's action as it is, because the single-line text cannot carry all of it:
+/// the input drops a script's line breaks and an application's saved name.
+fn submitted_action(current: Option<&Action>, kind: PowerUserKind, text: String) -> Option<Action> {
+    let seed = text_editor_seed(current, kind).replace(['\n', '\r'], "");
+    if !seed.is_empty() && seed == text {
+        return current.cloned();
+    }
+    power_user_action(kind, text)
+}
+
+/// `None` also for [`PowerUserKind::Workflow`] (no single-field editor here).
 fn power_user_action(kind: PowerUserKind, text: String) -> Option<Action> {
     if text.is_empty() {
         return None;
@@ -355,9 +412,11 @@ fn power_user_action(kind: PowerUserKind, text: String) -> Option<Action> {
         PowerUserKind::TypeText => Some(Action::TypeText(text)),
         PowerUserKind::RunAppleScript => Some(Action::RunAppleScript(text)),
         PowerUserKind::RunShellCommand => Some(Action::RunShellCommand(text)),
-        PowerUserKind::CustomShortcut
-        | PowerUserKind::OpenApplication
-        | PowerUserKind::Workflow => None,
+        PowerUserKind::CustomShortcut => text.parse::<KeyCombo>().ok().map(Action::CustomShortcut),
+        PowerUserKind::OpenApplication => ApplicationTarget::new(text, "")
+            .ok()
+            .map(Action::OpenApplication),
+        PowerUserKind::Workflow => None,
     }
 }
 
@@ -723,10 +782,47 @@ mod tests {
     }
 
     #[test]
-    fn power_user_action_leaves_custom_shortcuts_to_the_shortcut_editor() {
+    fn power_user_action_rejects_an_invalid_shortcut_and_a_blank_path() {
         assert_eq!(
-            power_user_action(PowerUserKind::CustomShortcut, "Ctrl+Alt+T".to_string()),
+            power_user_action(PowerUserKind::CustomShortcut, "Ctrl+".to_string()),
             None
+        );
+        assert_eq!(
+            power_user_action(PowerUserKind::OpenApplication, "  ".to_string()),
+            None
+        );
+    }
+
+    #[test]
+    fn resubmitting_an_unedited_field_keeps_what_the_field_cannot_show() {
+        let named = Action::OpenApplication(
+            ApplicationTarget::new("/Applications/Kitty.app", "Terminal").expect("a valid target"),
+        );
+        assert_eq!(
+            submitted_action(
+                Some(&named),
+                PowerUserKind::OpenApplication,
+                "/Applications/Kitty.app".to_string()
+            ),
+            Some(named)
+        );
+
+        let script = Action::RunShellCommand("cd /tmp\nls".to_string());
+        assert_eq!(
+            submitted_action(
+                Some(&script),
+                PowerUserKind::RunShellCommand,
+                "cd /tmpls".to_string()
+            ),
+            Some(script.clone())
+        );
+        assert_eq!(
+            submitted_action(
+                Some(&script),
+                PowerUserKind::RunShellCommand,
+                "pwd".to_string()
+            ),
+            Some(Action::RunShellCommand("pwd".to_string()))
         );
     }
 }
